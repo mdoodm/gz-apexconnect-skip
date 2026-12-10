@@ -1,10 +1,10 @@
 # gz-apexconnect-skip
 
-Skips the "Avalanche Apex Connect" account prompt in **Generation Zero** (Steam, Windows build).
-Steam ownership, DLC and Steam Cloud are not touched. Tested under Proton on Linux.
+Skips the "Avalanche Apex Connect" account prompt in **Generation Zero** (Steam, Windows build), and
+blocks the game's usage telemetry. Steam ownership, DLC and Steam Cloud are not touched. Tested under Proton on Linux.
 
-**Status: pre-release (v0.1.0).** Only game build `17040772` (Steam) is verified. On any other build the DLL
-checks itself, logs why and does nothing.
+**Status: pre-release (v0.2.0).** Only game build `17040772` (Steam) is verified for the prompt skip. On any other
+build the prompt skip checks itself, logs why and does nothing. Telemetry blocking does not depend on the build.
 
 ## What it does
 
@@ -42,6 +42,24 @@ To try it safely first, set `persist_optout_dry_run=1`: it logs the match and wr
 
 The game does not import `dwmapi.dll`, so that common proxy name never loads. It imports
 `XInputGetState` and `XInputSetState` from `XINPUT9_1_0.dll`, which this DLL forwards to the system copy.
+
+## Telemetry blocking (on by default in the release ini)
+
+The game sends usage events (start, heartbeat, close and similar) to `tracking2.avalanchestudios.com`.
+The proxy hooks the game's `WinHttpConnect` and, for hosts listed in `block_hosts`, hands the game a
+connection that points at a closed local port. The game sees an ordinary "connection refused", as if
+you were offline, and nothing is sent. The default list is `tracking2.avalanchestudios.com` and
+`metrics-web.avalanchestudios.com`.
+
+- **What is not blocked:** `genzero-social.avalanchestudios.com` (the account service), Steam, and the DLC art CDN.
+- **How it fails:** an earlier version failed the connection outright (a NULL handle) and the game exited.
+  This version does not do that; the game ran for several minutes in a live session with it on.
+- `http_log=1` logs every host the game connects to (once each) in `gz_offline.log`.
+  `block_dry_run=1` logs what would be blocked and lets it through.
+- Set `block_hosts=` to nothing to turn it off.
+- `metrics-web` was not seen in a short session. The game also has its own `--metrics-disable` switch,
+  which this repo does not use and which has not been tested here.
+- This only covers connections made through `WinHttpConnect`. Anything sent another way is not affected.
 
 ## Optional patches (off by default)
 

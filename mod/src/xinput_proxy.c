@@ -20,15 +20,20 @@ DWM_EXPORTS(X)
 #undef X
 
 static char g_dir[MAX_PATH], g_log[MAX_PATH], g_ini[MAX_PATH];
+static CRITICAL_SECTION g_lock; /* log + seen-host table: called from game threads too */
 
 static void logf_(const char *fmt, ...)
 {
     FILE *f; va_list ap; SYSTEMTIME t;
-    f = fopen(g_log, "a"); if (!f) return;
-    GetLocalTime(&t);
-    fprintf(f, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
-    fputc('\n', f); fclose(f);
+    EnterCriticalSection(&g_lock);
+    f = fopen(g_log, "a");
+    if (f) {
+        GetLocalTime(&t);
+        fprintf(f, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+        fputc('\n', f); fclose(f);
+    }
+    LeaveCriticalSection(&g_lock);
 }
 
 static int readable(const void *p, size_t len)
@@ -76,7 +81,82 @@ static int find_text(const uint8_t **base, size_t *len, uint32_t *rva)
 }
 
 static struct { int persist, persist_dry, pa, pa_dry, pb, pb_dry;
-                int delay_ms, timeout_ms, poll_ms, stable_s, wait_s, max_s; } cfg;
+                int delay_ms, timeout_ms, poll_ms, stable_s, wait_s, max_s;
+                int http_log, block_dry; char block_hosts[512]; } cfg;
+
+/* ---- WinHttpConnect hook: log / block telemetry hosts (IAT patch of the exe's WINHTTP import) ---- */
+typedef void *(WINAPI *WinHttpConnect_t)(void *session, LPCWSTR server, WORD port, DWORD reserved);
+static WinHttpConnect_t g_real_connect;
+static volatile LONG g_hook_state; /* 0 not installed, 1 installed, -1 gave up */
+#define SEEN_MAX 64
+static char g_seen[SEEN_MAX][280]; static int g_nseen;
+
+/* log each host:port|decision once, so a chatty game does not flood the log */
+static void log_once(const char *key, const char *fmt, const char *host, unsigned port)
+{
+    int i, fresh = 1;
+    EnterCriticalSection(&g_lock);
+    for (i = 0; i < g_nseen; i++) if (!strcmp(g_seen[i], key)) { fresh = 0; break; }
+    if (fresh && g_nseen < SEEN_MAX) { strncpy(g_seen[g_nseen], key, sizeof g_seen[0] - 1); g_seen[g_nseen][sizeof g_seen[0] - 1] = 0; g_nseen++; }
+    else if (fresh) fresh = 0;
+    LeaveCriticalSection(&g_lock);
+    if (fresh) logf_(fmt, host, port);
+}
+
+static void *WINAPI hook_WinHttpConnect(void *session, LPCWSTR server, WORD port, DWORD reserved)
+{
+    char host[256]; char key[280]; int i = 0;
+    if (server) for (; i < 255 && server[i]; i++) host[i] = (server[i] < 128) ? (char)server[i] : '?';
+    host[i] = 0;
+    if (cfg.http_log) { snprintf(key, sizeof key, "L|%s|%u", host, (unsigned)port); log_once(key, "http: connect %s:%u", host, (unsigned)port); }
+    if (cfg.block_hosts[0] && gz_host_listed(cfg.block_hosts, host)) {
+        if (cfg.block_dry) {
+            snprintf(key, sizeof key, "D|%s|%u", host, (unsigned)port);
+            log_once(key, "http: block_dry_run=1: would block %s:%u", host, (unsigned)port);
+        } else {
+            snprintf(key, sizeof key, "B|%s|%u", host, (unsigned)port);
+            log_once(key, "http: BLOCKED %s:%u", host, (unsigned)port);
+            /* Returning NULL here makes the game exit (seen live: exit code -1). Hand back a valid handle that
+               points at a closed local port instead: WinHTTP only touches the network when a request is sent,
+               so the game sees an ordinary "connection refused", the same as being offline. Nothing leaves the PC. */
+            return g_real_connect(session, L"127.0.0.1", 1, reserved);
+        }
+    }
+    return g_real_connect(session, server, port, reserved);
+}
+
+/* 1 = installed, 0 = not yet (retry), -1 = give up */
+static int try_install_hook(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL), wh = GetModuleHandleA("winhttp.dll");
+    uint64_t *slot; FARPROC real; DWORD old, tmp;
+    if (g_hook_state) return (int)g_hook_state;
+    if (!exe || !wh) return 0;
+    real = GetProcAddress(wh, "WinHttpConnect");
+    if (!real) return -1;
+    if (!readable(exe, 0x1000)) return 0;
+    slot = gz_iat_slot((const uint8_t*)exe, "WINHTTP.dll", "WinHttpConnect");
+    if (!slot) { logf_("http: exe has no WinHttpConnect import; hook not installed"); return -1; }
+    if ((FARPROC)(uintptr_t)*slot != real) return 0; /* import not resolved yet */
+    if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old)) { logf_("http: VirtualProtect on IAT failed err=%lu; hook not installed", GetLastError()); return -1; }
+    g_real_connect = (WinHttpConnect_t)real;
+    *slot = (uint64_t)(uintptr_t)hook_WinHttpConnect;
+    VirtualProtect(slot, 8, old, &tmp);
+    logf_("http: WinHttpConnect hook installed (log=%d block_dry_run=%d block_hosts=\"%s\")", cfg.http_log, cfg.block_dry, cfg.block_hosts);
+    return 1;
+}
+static DWORD WINAPI hook_retry(LPVOID arg)
+{
+    int i, r; (void)arg;
+    for (i = 0; i < 200; i++) {            /* up to ~20 s */
+        r = try_install_hook();
+        if (r) { g_hook_state = r; if (r < 0) logf_("http: hook not installed"); return 0; }
+        Sleep(100);
+    }
+    logf_("http: GIVE UP: WinHttpConnect import never resolved; hook not installed");
+    g_hook_state = -1;
+    return 0;
+}
 
 /* Returns 1 when done (patched / dry run / aborted), 0 when .text not scannable yet. */
 static int do_patch(const gz_patch *p, int dry, const uint8_t *tb, size_t tl, uint32_t trva)
@@ -145,6 +225,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID res)
 #undef X
         };
         DisableThreadLibraryCalls(h);
+        InitializeCriticalSection(&g_lock);
         GetSystemDirectoryA(p, MAX_PATH);
         strncat(p, "\\xinput9_1_0.dll", MAX_PATH - strlen(p) - 1);
         sys = LoadLibraryA(p);
@@ -166,12 +247,20 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID res)
         cfg.poll_ms = I("keep_poll_ms", 250); cfg.stable_s = I("keep_stable_s", 60);
         cfg.wait_s = I("keep_wait_s", 600); cfg.max_s = I("keep_max_s", 1800);
         if (cfg.poll_ms < 50) cfg.poll_ms = 50;
+        cfg.http_log = I("http_log", 0); cfg.block_dry = I("block_dry_run", 0);
+        GetPrivateProfileStringA("gz_offline", "block_hosts", "", cfg.block_hosts, (DWORD)sizeof cfg.block_hosts, g_ini);
 #undef I
         logf_("gz_offline proxy loaded; system xinput9_1_0 %s", sys ? "ok" : "MISSING");
         if (cfg.persist || cfg.pa || cfg.pb) {
             HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
             if (t) CloseHandle(t); else logf_("CreateThread failed; nothing done");
-        } else logf_("all features disabled (set persist_optout=1 / patch_pa=1 / patch_pb=1 in gz_offline.ini)");
+        } else if (!cfg.http_log && !cfg.block_hosts[0])
+            logf_("all features disabled (set persist_optout=1 / patch_pa=1 / patch_pb=1 / block_hosts=... in gz_offline.ini)");
+        if (cfg.http_log || cfg.block_hosts[0]) {
+            int r = try_install_hook();
+            if (r) { g_hook_state = r; if (r < 0) logf_("http: hook not installed"); }
+            else { HANDLE t = CreateThread(NULL, 0, hook_retry, NULL, 0, NULL); if (t) CloseHandle(t); }
+        }
     }
     return TRUE;
 }

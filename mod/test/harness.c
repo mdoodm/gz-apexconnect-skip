@@ -133,6 +133,45 @@ int main(int argc,char**argv){
     CHECK(found>=2&&covered==found,"every XINPUT9_1_0 import of the exe is exported by the proxy");
     CHECK(ordinal==0,"exe imports XINPUT9_1_0 by name only (no ordinal imports)");
   }
+  printf("--- host blocking: list matcher ---\n");
+  { const char*L="tracking2.avalanchestudios.com, metrics-web.avalanchestudios.com";
+    CHECK(gz_host_listed(L,"tracking2.avalanchestudios.com"),"listed host matches");
+    CHECK(gz_host_listed(L,"METRICS-WEB.AvalancheStudios.com"),"match is case-insensitive");
+    CHECK(!gz_host_listed(L,"genzero-social.avalanchestudios.com"),"account service is not blocked");
+    CHECK(!gz_host_listed(L,"genzero-cdn.avalanchestudios.com"),"CDN is not blocked");
+    CHECK(!gz_host_listed(L,"tracking2.avalanchestudios.com.evil.example"),"no prefix match");
+    CHECK(!gz_host_listed(L,"xtracking2.avalanchestudios.com"),"no suffix match for plain entries");
+    CHECK(!gz_host_listed(L,"avalanchestudios.com"),"parent domain not matched");
+    CHECK(!gz_host_listed("",  "tracking2.avalanchestudios.com"),"empty list blocks nothing");
+    CHECK(!gz_host_listed(NULL,"x"),"NULL list blocks nothing");
+    CHECK(!gz_host_listed(L,""),"empty host blocks nothing");
+    CHECK(gz_host_listed("a.test;b.test\tc.test\n d.test","c.test") && gz_host_listed("a.test;b.test\tc.test\n d.test","d.test"),"separators , ; space tab newline");
+    CHECK(gz_host_listed("*.avalanchestudios.com","tracking2.avalanchestudios.com"),"wildcard matches a subdomain");
+    CHECK(!gz_host_listed("*.avalanchestudios.com","avalanchestudios.com"),"wildcard does not match the bare domain");
+    CHECK(!gz_host_listed("*.","a.b") && !gz_host_listed("*","a.b"),"degenerate wildcards match nothing");
+  }
+  printf("--- host blocking: IAT slot finder on a mapped copy of the exe ---\n");
+  { uint32_t soi=u32(b+pe+24+56), soh=u32(b+pe+24+60); uint8_t*img=calloc(1,soi);
+    memcpy(img,b,soh); const uint8_t*q=b+pe+24+opt;
+    for(int i=0;i<ns;i++,q+=40){uint32_t v=u32(q+12),rs=u32(q+16),rp=u32(q+20); if(rs&&(uint64_t)v+rs<=soi&&(uint64_t)rp+rs<=(uint64_t)sz)memcpy(img+v,b+rp,rs);}
+    uint64_t*s1=gz_iat_slot(img,"WINHTTP.dll","WinHttpConnect");
+    CHECK(s1!=NULL,"finds WinHttpConnect in the WINHTTP.dll import table");
+    if(s1){ uint32_t rva=(uint32_t)(*s1); const char*nm=(const char*)img+rva+2;
+      CHECK(!strcmp(nm,"WinHttpConnect"),"slot holds the hint/name entry of WinHttpConnect (unbound image)");
+      CHECK((const uint8_t*)s1>=img&&(const uint8_t*)s1+8<=img+soi,"slot lies inside the image"); }
+    CHECK(gz_iat_slot(img,"winhttp.DLL","winhttpconnect")!=NULL,"dll and function names match case-insensitively");
+    CHECK(gz_iat_slot(img,"WINHTTP.dll","WinHttpConnectX")==NULL,"unknown function: NULL");
+    CHECK(gz_iat_slot(img,"WINHTTPX.dll","WinHttpConnect")==NULL,"unknown dll: NULL");
+    CHECK(gz_iat_slot(img,"XINPUT9_1_0.dll","WinHttpConnect")==NULL,"function in the wrong dll: NULL");
+    CHECK(gz_iat_slot(img,"XINPUT9_1_0.dll","XInputGetState")!=NULL,"finder also works for another dll");
+    CHECK(gz_iat_slot(NULL,"WINHTTP.dll","WinHttpConnect")==NULL,"NULL image: NULL");
+    { uint8_t*bad=malloc(soi); memcpy(bad,img,soi); bad[0]='X'; CHECK(gz_iat_slot(bad,"WINHTTP.dll","WinHttpConnect")==NULL,"bad MZ: NULL");
+      memcpy(bad,img,soi); bad[pe]='X'; CHECK(gz_iat_slot(bad,"WINHTTP.dll","WinHttpConnect")==NULL,"bad PE signature: NULL");
+      memcpy(bad,img,soi); memset(bad+u32(b+pe+24+0x70+8),0xff,64); CHECK(gz_iat_slot(bad,"WINHTTP.dll","WinHttpConnect")==NULL,"garbage import descriptors: NULL, no overrun");
+      memcpy(bad,img,soi); { uint32_t o=pe+24+0x70+8; uint32_t big=soi+0x1000; memcpy(bad+o,&big,4); } CHECK(gz_iat_slot(bad,"WINHTTP.dll","WinHttpConnect")==NULL,"import dir RVA outside the image: NULL");
+      free(bad); }
+    free(img); }
+
   printf("\n%s (%d failures)\n",fails?"FAILED":"ALL PASSED",fails);
   return fails?1:0;
 }

@@ -146,4 +146,76 @@ static int gz_keep_run(uint8_t *volatile *slot, const gz_keep_cfg *c, const gz_o
         o->sleep_ms(c->poll_ms);
     }
 }
+
+/* ---- network host blocking (telemetry) ---- */
+static int gz_lc(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+static int gz_ieq(const char *a, size_t al, const char *b, size_t bl)
+{
+    size_t i;
+    if (al != bl) return 0;
+    for (i = 0; i < al; i++) if (gz_lc((unsigned char)a[i]) != gz_lc((unsigned char)b[i])) return 0;
+    return 1;
+}
+/* list: entries separated by ',' ';' or whitespace. "host" matches exactly (case-insensitive);
+   "*.example.com" matches any subdomain of example.com, not example.com itself. */
+static int gz_host_listed(const char *list, const char *host)
+{
+    size_t hl = host ? strlen(host) : 0;
+    const char *p = list;
+    if (!list || !host || !hl) return 0;
+    while (*p) {
+        const char *s; size_t n;
+        while (*p == ',' || *p == ';' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        s = p;
+        while (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        n = (size_t)(p - s);
+        if (!n) continue;
+        if (n > 2 && s[0] == '*' && s[1] == '.') {
+            if (hl > n - 1 && gz_ieq(host + hl - (n - 1), n - 1, s + 1, n - 1)) return 1;
+        } else if (gz_ieq(host, hl, s, n)) return 1;
+    }
+    return 0;
+}
+
+/* Locate the IAT slot of an import by name inside a LOADED PE64 image (img = module base, offsets are RVAs).
+   Returns a pointer to the 8-byte slot or NULL. Every read is bounds-checked against SizeOfImage. */
+static uint32_t gz_rd32(const uint8_t *img, uint32_t size, uint32_t off)
+{ uint32_t v = 0; if ((uint64_t)off + 4 <= size) memcpy(&v, img + off, 4); return v; }
+static uint64_t gz_rd64(const uint8_t *img, uint32_t size, uint32_t off)
+{ uint64_t v = 0; if ((uint64_t)off + 8 <= size) memcpy(&v, img + off, 8); return v; }
+static int gz_cstr_ieq(const uint8_t *img, uint32_t size, uint32_t off, const char *want)
+{
+    size_t n = strlen(want), i;
+    if (!off || (uint64_t)off + n + 1 > size) return 0;
+    for (i = 0; i < n; i++) if (gz_lc(img[off + i]) != gz_lc((unsigned char)want[i])) return 0;
+    return img[off + n] == 0;
+}
+static uint64_t *gz_iat_slot(const uint8_t *img, const char *dll, const char *func)
+{
+    uint32_t lfanew, size, impva, d, maxd;
+    if (!img || gz_rd32(img, 0x1000, 0) == 0) return NULL;
+    if ((gz_rd32(img, 0x1000, 0) & 0xffffu) != 0x5a4du) return NULL;
+    lfanew = gz_rd32(img, 0x1000, 0x3c);
+    if (lfanew > 0x1000 - 0x120 || gz_rd32(img, 0x1000, lfanew) != 0x00004550u) return NULL;
+    if ((gz_rd32(img, 0x1000, lfanew + 24) & 0xffffu) != 0x20bu) return NULL;
+    size = gz_rd32(img, 0x1000, lfanew + 24 + 56);          /* SizeOfImage */
+    impva = gz_rd32(img, 0x1000, lfanew + 24 + 0x70 + 8);   /* import directory RVA */
+    if (!size || !impva || impva >= size) return NULL;
+    for (d = impva, maxd = 0; maxd < 512; d += 20, maxd++) {
+        uint32_t name = gz_rd32(img, size, d + 12), oft = gz_rd32(img, size, d), ft = gz_rd32(img, size, d + 16), k;
+        if (!name) break;
+        if (!gz_cstr_ieq(img, size, name, dll)) continue;
+        if (!oft) oft = ft;
+        if (!ft || !oft) return NULL;
+        for (k = 0; k < 4096; k++) {
+            uint64_t th = gz_rd64(img, size, oft + 8 * k);
+            if (!th) break;
+            if (th >> 63) continue;                          /* ordinal import */
+            if (gz_cstr_ieq(img, size, (uint32_t)th + 2, func))
+                return ((uint64_t)ft + 8 * k + 8 <= size) ? (uint64_t *)(uintptr_t)(img + ft + 8 * k) : NULL;
+        }
+        return NULL;
+    }
+    return NULL;
+}
 #endif

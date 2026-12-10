@@ -20,3 +20,11 @@ keep_poll_ms=250
 keep_stable_s=60
 keep_wait_s=600
 keep_max_s=1800
+; telemetry blocking: connections the game opens (WinHttpConnect) to these hosts are pointed at a closed local
+; port, so the game sees an ordinary "connection refused" and nothing is sent. Comma or space separated;
+; "*.example.com" matches subdomains. Empty = block nothing. The account service (genzero-social) is NOT listed.
+block_hosts=tracking2.avalanchestudios.com,metrics-web.avalanchestudios.com
+; 1 = log what would be blocked but let it through
+block_dry_run=0
+; 1 = log every host the game connects to (once each)
+http_log=0
