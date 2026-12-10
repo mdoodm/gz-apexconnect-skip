@@ -1,0 +1,22 @@
+[gz_offline]
+; every feature is OFF until its live probe passes. *_dry_run=1 = find/log, do not write.
+; Keep sticky "opted out" byte CSocialManager+0x44 at 1 (heap write, no code change).
+; Only runs on Steam build 17040772 (PE timestamp + code anchor verified), else does nothing.
+persist_optout=1
+persist_optout_dry_run=0
+; code patches, each applied only if its masked pattern matches exactly once
+; PA: Update never re-requests the Apex Connect screen in client state 0xe/0xf (75 -> EB)
+patch_pa=0
+patch_pa_dry_run=0
+; PB: Update never posts the state-0x11 signup event (jne -> jmp)
+patch_pb=0
+patch_pb_dry_run=0
+; wait before first .text scan, and give-up time for it
+delay_ms=1000
+timeout_ms=120000
+; keeper: poll period, stop after this many seconds with byte stable at 1,
+; give up if no manager pointer within wait_s, hard cap max_s
+keep_poll_ms=250
+keep_stable_s=60
+keep_wait_s=600
+keep_max_s=1800

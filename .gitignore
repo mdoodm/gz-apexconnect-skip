@@ -1,0 +1,4 @@
+mod/out/
+*.log
+dist/
+graphify-out/
